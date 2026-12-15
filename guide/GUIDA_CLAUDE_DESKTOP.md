@@ -44,7 +44,7 @@ Sicurezza: Claude Desktop chiede il tuo permesso prima di usare uno strumento; l
 Se l'IP della scheda cambia, conviene riservarlo nella iliadbox (DHCP statico) oppure aggiornare `ESP32_URL`.
 
 ## 6. Test
-1. `curl -X POST -d '{"id":"t","cmd":"stato"}' http://192.168.1.51/cmd` → JSON con `"ok":true`.
+1. `curl -X POST -H 'Content-Type: application/json' -d '{"id":"t","cmd":"stato"}' http://192.168.1.51/cmd` → JSON con `"ok":true`.
 2. Claude Desktop → icona degli strumenti: compare **esp32** con 5 strumenti.
 3. Chiedi "com'è la scheda ESP32?" → Claude chiede il permesso per `esp32_stato` e risponde con temperatura e Wi-Fi.
 4. "Accendi il LED" → il LED si accende.
