@@ -1,0 +1,7 @@
+# Password, token e chiavi: mai su Git
+secrets.h
+*.env
+.env*
+# macOS / build
+.DS_Store
+build/
