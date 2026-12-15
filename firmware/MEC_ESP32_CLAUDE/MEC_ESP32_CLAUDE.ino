@@ -1,0 +1,305 @@
+/*
+  MEC_ESP32_CLAUDE - ESP32-C3 comandabile da Claude tramite la pagina iPhone
+  https://luca-casarotto.github.io/ESP32/
+
+  Due canali, stessi comandi:
+   - Bluetooth LE: servizio "Nordic UART" (UUID 6E400001-...), per Bluefy su iPhone;
+   - Wi-Fi + MQTT con TLS (es. HiveMQ Cloud): topic <MQTT_TOPIC>/cmd e <MQTT_TOPIC>/res.
+
+  Protocollo: una riga JSON per comando, terminata da '\n'.
+    {"id":"a1","cmd":"stato"}
+    {"id":"a2","cmd":"led","acceso":true}
+    {"id":"a3","cmd":"pin_scrivi","pin":4,"valore":1,"durata_s":10}
+    {"id":"a4","cmd":"pin_leggi","pin":3}
+    {"id":"a5","cmd":"tutto_spento"}
+  Risposta: {"id":"a1","ok":true,...} oppure {"id":"a1","ok":false,"errore":"..."}
+
+  Sicurezza: ogni uscita accesa con pin_scrivi torna a 0 da sola dopo durata_s
+  (default 10 s, massimo 300 s). Usare le uscite solo per pilotare moduli a bassa
+  tensione (relè su scheda isolata, LED, ingressi logici a 3,3 V).
+
+  Arduino IDE: scheda "ESP32C3 Dev Module", USB CDC On Boot: Enabled,
+  Partition Scheme: Huge APP. Librerie: PubSubClient (Nick O'Leary), ArduinoJson (Benoit Blanchon).
+*/
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#include "secrets.h"
+
+// ---------- Pin ----------
+// LED di bordo: GPIO8 su SuperMini e DevKitM-1 [da verificare sulla tua scheda].
+// GPIO8 è un pin di strapping: va bene come uscita dopo l'avvio.
+const int  LED_PIN = 8;
+const bool LED_ATTIVO_BASSO = true;      // SuperMini: il LED si accende con LOW
+
+// Uscite consentite a Claude (niente pin di strapping 2/8/9, niente USB 18/19)
+const int PIN_USCITE[]  = {3, 4, 5, 6, 7, 10};
+// Ingressi leggibili
+const int PIN_INGRESSI[] = {0, 1, 3, 4, 5, 6, 7, 10};
+const unsigned long DURATA_DEFAULT_S = 10;
+const unsigned long DURATA_MAX_S     = 300;
+
+// Scadenza (millis) di ogni uscita accesa; 0 = spenta
+unsigned long scadenzaPin[22] = {0};
+bool ledAcceso = false;
+
+// ---------- Rete ----------
+WiFiClientSecure tls;
+PubSubClient mqtt(tls);
+WebServer server(80);
+String topicCmd = String(MQTT_TOPIC) + "/cmd";
+String topicRes = String(MQTT_TOPIC) + "/res";
+unsigned long ultimoTentativoWifi = 0, ultimoTentativoMqtt = 0;
+
+// ---------- Bluetooth LE (Nordic UART Service) ----------
+#define NUS_SERVICE "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define NUS_RX      "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"   // il telefono scrive qui
+#define NUS_TX      "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"   // la scheda notifica qui
+BLECharacteristic *txChar = nullptr;
+volatile bool bleCollegato = false;
+String bleBuffer;                // riga in arrivo dal telefono
+String bleComandoPronto;         // comando completo da eseguire nel loop
+volatile bool bleHaComando = false;
+
+class ServerCB : public BLEServerCallbacks {
+  void onConnect(BLEServer *s) { bleCollegato = true; }
+  void onDisconnect(BLEServer *s) {
+    bleCollegato = false;
+    BLEDevice::startAdvertising();   // torna visibile
+  }
+};
+
+class RxCB : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) {
+    // .c_str() funziona sia con il core 2.x (std::string) sia con il 3.x (String)
+    String parte = String(c->getValue().c_str());
+    for (size_t i = 0; i < parte.length(); i++) {
+      char ch = parte[i];
+      if (ch == '\n') {
+        if (!bleHaComando) { bleComandoPronto = bleBuffer; bleHaComando = true; }
+        bleBuffer = "";
+      } else if (bleBuffer.length() < 1024) {
+        bleBuffer += ch;
+      }
+    }
+  }
+};
+
+// Invia una risposta via BLE a pezzi (l'MTU può essere piccolo), chiusa da '\n'
+void bleInvia(const String &s) {
+  if (!bleCollegato || !txChar) return;
+  String msg = s + "\n";
+  const size_t PEZZO = 100;
+  for (size_t i = 0; i < msg.length(); i += PEZZO) {
+    String p = msg.substring(i, i + PEZZO);
+    txChar->setValue((uint8_t *)p.c_str(), p.length());
+    txChar->notify();
+    delay(8);
+  }
+}
+
+// ---------- Uscite ----------
+void scriviLed(bool acceso) {
+  ledAcceso = acceso;
+  digitalWrite(LED_PIN, (acceso ^ LED_ATTIVO_BASSO) ? HIGH : LOW);
+}
+
+bool inLista(int pin, const int *lista, size_t n) {
+  for (size_t i = 0; i < n; i++) if (lista[i] == pin) return true;
+  return false;
+}
+
+void tuttoSpento() {
+  for (int p : PIN_USCITE) { digitalWrite(p, LOW); scadenzaPin[p] = 0; }
+  scriviLed(false);
+}
+
+// ---------- Comandi ----------
+void aggiungiStato(JsonDocument &r) {
+  r["uptime_s"]   = millis() / 1000;
+  r["temp_c"]     = temperatureRead();
+  r["heap_libero"] = ESP.getFreeHeap();
+  r["wifi"]       = WiFi.status() == WL_CONNECTED;
+  if (WiFi.status() == WL_CONNECTED) {
+    r["ip"]   = WiFi.localIP().toString();
+    r["rssi"] = WiFi.RSSI();
+  }
+  r["mqtt"]      = mqtt.connected();
+  r["bluetooth"] = (bool)bleCollegato;
+  r["led"]       = ledAcceso;
+  JsonArray accese = r["uscite_accese"].to<JsonArray>();
+  for (int p : PIN_USCITE) {
+    if (scadenzaPin[p]) {
+      JsonObject o = accese.add<JsonObject>();
+      o["pin"] = p;
+      o["spegne_tra_s"] = (scadenzaPin[p] - millis()) / 1000;
+    }
+  }
+}
+
+String esegui(const String &riga) {
+  JsonDocument req, res;
+  if (deserializeJson(req, riga)) {
+    res["ok"] = false; res["errore"] = "JSON non valido";
+  } else {
+    res["id"] = req["id"] | "";
+    String cmd = req["cmd"] | "";
+    res["ok"] = true;
+    if (cmd == "stato") {
+      aggiungiStato(res);
+    } else if (cmd == "led") {
+      scriviLed(req["acceso"] | false);
+      res["led"] = ledAcceso;
+    } else if (cmd == "pin_scrivi") {
+      int pin = req["pin"] | -1;
+      int val = req["valore"] | 0;
+      unsigned long d = req["durata_s"] | DURATA_DEFAULT_S;
+      if (!inLista(pin, PIN_USCITE, sizeof(PIN_USCITE) / sizeof(int))) {
+        res["ok"] = false; res["errore"] = "pin non consentito come uscita";
+      } else {
+        if (d < 1) d = 1;
+        if (d > DURATA_MAX_S) d = DURATA_MAX_S;
+        digitalWrite(pin, val ? HIGH : LOW);
+        scadenzaPin[pin] = val ? millis() + d * 1000UL : 0;
+        res["pin"] = pin; res["valore"] = val ? 1 : 0;
+        if (val) res["spegne_tra_s"] = d;
+      }
+    } else if (cmd == "pin_leggi") {
+      int pin = req["pin"] | -1;
+      if (!inLista(pin, PIN_INGRESSI, sizeof(PIN_INGRESSI) / sizeof(int))) {
+        res["ok"] = false; res["errore"] = "pin non consentito in lettura";
+      } else {
+        // Le uscite si leggono senza cambiarne la modalità
+        if (!inLista(pin, PIN_USCITE, sizeof(PIN_USCITE) / sizeof(int)) || !scadenzaPin[pin])
+          pinMode(pin, INPUT_PULLUP);
+        res["pin"] = pin; res["valore"] = digitalRead(pin);
+        if (!scadenzaPin[pin] && inLista(pin, PIN_USCITE, sizeof(PIN_USCITE) / sizeof(int))) {
+          pinMode(pin, OUTPUT); digitalWrite(pin, LOW);   // torna uscita spenta
+        }
+      }
+    } else if (cmd == "tutto_spento") {
+      tuttoSpento();
+    } else {
+      res["ok"] = false; res["errore"] = "comando sconosciuto: " + cmd;
+    }
+  }
+  String out; serializeJson(res, out);
+  Serial.print("-> "); Serial.println(out);
+  return out;
+}
+
+// ---------- MQTT ----------
+void suMessaggioMqtt(char *topic, byte *payload, unsigned int len) {
+  String riga; riga.reserve(len);
+  for (unsigned int i = 0; i < len; i++) riga += (char)payload[i];
+  riga.trim();
+  Serial.print("MQTT <- "); Serial.println(riga);
+  String out = esegui(riga);
+  mqtt.publish(topicRes.c_str(), out.c_str());
+}
+
+void gestisciRete() {
+  unsigned long ora = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    if (ora - ultimoTentativoWifi > 15000) {     // riprova ogni 15 s, senza bloccare
+      ultimoTentativoWifi = ora;
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      Serial.println("Wi-Fi: connessione in corso...");
+    }
+    return;
+  }
+  if (!mqtt.connected() && ora - ultimoTentativoMqtt > 10000) {
+    ultimoTentativoMqtt = ora;
+    String id = String(NOME_SCHEDA) + "-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+    Serial.print("MQTT: connessione a "); Serial.println(MQTT_HOST);
+    if (mqtt.connect(id.c_str(), MQTT_USER, MQTT_PASSWORD)) {
+      mqtt.subscribe(topicCmd.c_str());
+      Serial.println("MQTT: collegato");
+    } else {
+      Serial.print("MQTT: errore "); Serial.println(mqtt.state());
+    }
+  }
+  mqtt.loop();
+}
+
+// ---------- Pagina di stato in rete locale ----------
+void handleStato() {
+  JsonDocument r; aggiungiStato(r);
+  String out; serializeJson(r, out);
+  server.send(200, "application/json", out);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println("\nAvvio MEC_ESP32_CLAUDE...");
+
+  pinMode(LED_PIN, OUTPUT); scriviLed(false);
+  for (int p : PIN_USCITE) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+
+  // Bluetooth LE
+  BLEDevice::init(NOME_SCHEDA);
+  BLEDevice::setMTU(185);
+  BLEServer *srv = BLEDevice::createServer();
+  srv->setCallbacks(new ServerCB());
+  BLEService *svc = srv->createService(NUS_SERVICE);
+  txChar = svc->createCharacteristic(NUS_TX, BLECharacteristic::PROPERTY_NOTIFY);
+  txChar->addDescriptor(new BLE2902());
+  BLECharacteristic *rx = svc->createCharacteristic(
+      NUS_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  rx->setCallbacks(new RxCB());
+  svc->start();
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(NUS_SERVICE);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+  Serial.println("Bluetooth LE attivo: " NOME_SCHEDA);
+
+  // Wi-Fi + MQTT con TLS
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(NOME_SCHEDA);
+  tls.setCACert(ROOT_CA);
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(1024);
+  mqtt.setKeepAlive(30);
+  mqtt.setCallback(suMessaggioMqtt);
+
+  server.on("/stato", handleStato);
+  server.begin();
+}
+
+void loop() {
+  // Comando arrivato via Bluetooth
+  if (bleHaComando) {
+    String riga = bleComandoPronto;
+    bleHaComando = false;
+    Serial.print("BLE <- "); Serial.println(riga);
+    bleInvia(esegui(riga));
+  }
+
+  // Spegnimento automatico delle uscite
+  unsigned long ora = millis();
+  for (int p : PIN_USCITE) {
+    if (scadenzaPin[p] && (long)(ora - scadenzaPin[p]) >= 0) {
+      digitalWrite(p, LOW); scadenzaPin[p] = 0;
+      Serial.printf("Uscita %d spenta (timeout)\n", p);
+    }
+  }
+
+  static bool ipStampato = false;
+  if (WiFi.status() == WL_CONNECTED && !ipStampato) {
+    ipStampato = true;
+    Serial.print("Wi-Fi collegato, IP: "); Serial.println(WiFi.localIP());
+  } else if (WiFi.status() != WL_CONNECTED) {
+    ipStampato = false;
+  }
+
+  gestisciRete();
+  server.handleClient();
+}
