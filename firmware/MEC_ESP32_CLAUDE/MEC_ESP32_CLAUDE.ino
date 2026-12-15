@@ -4,7 +4,8 @@
 
   Due canali, stessi comandi:
    - Bluetooth LE: servizio "Nordic UART" (UUID 6E400001-...), per Bluefy su iPhone;
-   - Wi-Fi + MQTT con TLS (es. HiveMQ Cloud): topic <MQTT_TOPIC>/cmd e <MQTT_TOPIC>/res.
+   - Wi-Fi + MQTT con TLS (es. HiveMQ Cloud): topic <MQTT_TOPIC>/cmd e <MQTT_TOPIC>/res;
+   - Wi-Fi in rete locale: POST http://IP/cmd (per il server MCP di Claude Desktop sul Mac).
 
   Protocollo: una riga JSON per comando, terminata da '\n'.
     {"id":"a1","cmd":"stato"}
@@ -235,6 +236,18 @@ void handleStato() {
   server.send(200, "application/json", out);
 }
 
+// POST /cmd con lo stesso JSON di Bluetooth e MQTT: lo usa il server MCP sul Mac
+// (Claude Desktop). Solo rete di casa: non esporre questa porta su internet.
+void handleCmd() {
+  if (server.method() != HTTP_POST || !server.hasArg("plain")) {
+    server.send(400, "application/json", "{\"ok\":false,\"errore\":\"serve POST con JSON\"}");
+    return;
+  }
+  String riga = server.arg("plain");
+  Serial.print("HTTP <- "); Serial.println(riga);
+  server.send(200, "application/json", esegui(riga));
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1500);
@@ -271,6 +284,7 @@ void setup() {
   mqtt.setCallback(suMessaggioMqtt);
 
   server.on("/stato", handleStato);
+  server.on("/cmd", handleCmd);
   server.begin();
 }
 
