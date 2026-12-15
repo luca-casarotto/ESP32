@@ -24,6 +24,8 @@
   .pill.on { color:var(--ok); border-color:var(--ok); }
   button { font:inherit; font-size:14px; padding:7px 12px; border-radius:10px; border:1px solid var(--line);
            background:var(--card); color:var(--ink); }
+  a.talk { display:inline-block; font-size:15px; padding:9px 14px; border-radius:10px; background:var(--accent);
+           color:#fff; text-decoration:none; }
   button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
   button:disabled { opacity:.5; }
   details { margin-top:8px; }
@@ -56,6 +58,10 @@
     <button id="btnNew" type="button">Nuova chat</button>
   </div>
   <p id="bleNote" class="note" hidden>Questo browser non supporta il Bluetooth web (Safari non lo supporta). Apri la pagina nell'app gratuita <b>Bluefy</b> per usare il Bluetooth, oppure usa il canale Wi-Fi.</p>
+  <div class="bar" style="margin-top:8px">
+    <a class="talk" href="https://claude.ai/code/project/chan_01CCApJhP8PGDCkrgRC7eMQb">💬 Parla con Claude (progetto ESP32)</a>
+  </div>
+  <p class="note">Si apre il tuo progetto Claude ESP32: lì Claude comanda la scheda con il tuo abbonamento, senza costi in più.</p>
   <div class="bar" id="quick" style="margin-top:8px">
     <button type="button" data-q="ledOn">LED acceso</button>
     <button type="button" data-q="ledOff">LED spento</button>
@@ -110,7 +116,7 @@
 <div id="chat"></div>
 
 <form id="form">
-  <input id="txt" autocomplete="off" placeholder="Chiedi qualcosa alla scheda…">
+  <input id="txt" autocomplete="off" placeholder="Chat con chiave API (a pagamento)…">
   <button class="primary" id="btnSend">Invia</button>
 </form>
 
