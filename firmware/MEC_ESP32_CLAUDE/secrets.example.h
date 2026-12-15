@@ -55,3 +55,8 @@ mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
 emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 -----END CERTIFICATE-----
 )PEM";
+
+// Ponte Cloudflare (facoltativo): togli i // e compila per comandare la scheda
+// da Claude anche a Mac spento. Vedi guide/GUIDA_PONTE_CLOUDFLARE.md
+// #define PONTE_URL    "https://esp32-ponte.TUO-SOTTODOMINIO.workers.dev"
+// #define DEVICE_TOKEN "CODICE_SEGRETO_SCHEDA"

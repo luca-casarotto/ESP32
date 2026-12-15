@@ -5,7 +5,9 @@
   Due canali, stessi comandi:
    - Bluetooth LE: servizio "Nordic UART" (UUID 6E400001-...), per Bluefy su iPhone;
    - Wi-Fi + MQTT con TLS (es. HiveMQ Cloud): topic <MQTT_TOPIC>/cmd e <MQTT_TOPIC>/res;
-   - Wi-Fi in rete locale: POST http://IP/cmd (per il server MCP di Claude Desktop sul Mac).
+   - Wi-Fi in rete locale: POST http://IP/cmd (per il server MCP di Claude Desktop sul Mac);
+   - ponte su Cloudflare (se PONTE_URL è in secrets.h): la scheda chiede i comandi ogni 2 s,
+     così Claude (anche da iPhone, connettore personalizzato) la comanda a Mac spento.
 
   Protocollo: una riga JSON per comando, terminata da '\n'.
     {"id":"a1","cmd":"stato"}
@@ -31,6 +33,10 @@
 #include <BLEServer.h>
 #include <BLE2902.h>
 #include "secrets.h"
+#ifdef PONTE_URL
+#include <HTTPClient.h>
+#include "ponte_ca.h"
+#endif
 
 // ---------- Pin ----------
 // LED di bordo: GPIO8 su SuperMini e DevKitM-1 [da verificare sulla tua scheda].
@@ -233,7 +239,79 @@ void gestisciRete() {
   mqtt.loop();
 }
 
+
+// ---------- Ponte Cloudflare (Claude da ovunque, Mac spento) ----------
+#ifdef PONTE_URL
+WiFiClientSecure tlsPonte;
+HTTPClient httpPonte;
+unsigned long ultimoPoll = 0;
+
+void gestisciPonte() {
+  if (WiFi.status() != WL_CONNECTED || millis() - ultimoPoll < 2000) return;
+  ultimoPoll = millis();
+  httpPonte.setReuse(true);                      // tiene aperta la connessione TLS
+  httpPonte.setTimeout(5000);
+  if (!httpPonte.begin(tlsPonte, String(PONTE_URL) + "/scheda/prossimo")) return;
+  httpPonte.addHeader("X-Token", DEVICE_TOKEN);
+  int code = httpPonte.GET();
+  if (code != 200) {
+    if (code != 204) Serial.printf("Ponte: risposta %d\n", code);
+    httpPonte.end();
+    return;
+  }
+  String body = httpPonte.getString();
+  httpPonte.end();
+
+  JsonDocument c;
+  if (deserializeJson(c, body)) return;
+  long id = c["id"] | -1;
+  String riga = c["riga"] | "";
+  Serial.print("Ponte <- "); Serial.println(riga);
+  JsonDocument r;
+  r["id"] = id;
+  r["risposta"] = esegui(riga);
+  String out; serializeJson(r, out);
+
+  if (!httpPonte.begin(tlsPonte, String(PONTE_URL) + "/scheda/risultato")) return;
+  httpPonte.addHeader("X-Token", DEVICE_TOKEN);
+  httpPonte.addHeader("Content-Type", "application/json");
+  int pc = httpPonte.POST(out);
+  if (pc != 200) Serial.printf("Ponte: invio risultato fallito (%d)\n", pc);
+  httpPonte.end();
+}
+#else
+void gestisciPonte() {}
+#endif
+
 // ---------- Pagina di stato in rete locale ----------
+// Pagina con pulsanti: http://IP/ da Safari nella rete di casa (senza Claude, senza Mac)
+const char PAGINA[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="it"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes"><title>MEC_ESP32</title>
+<style>body{font:16px -apple-system,system-ui,sans-serif;margin:16px;max-width:520px}
+h1{font-size:20px}button{font:inherit;padding:12px 14px;margin:4px;border-radius:12px;border:1px solid #ccc;background:#fff}
+button.on{background:#2f7d4f;color:#fff;border-color:#2f7d4f}.row{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:8px 0}
+.lbl{width:80px;color:#666}pre{font-size:12px;background:#f3f3f0;padding:8px;border-radius:8px;white-space:pre-wrap}
+select{font:inherit;padding:8px;border-radius:8px}</style></head><body>
+<h1>MEC_ESP32</h1>
+<div class="row"><span class="lbl">LED</span><button id="ledOn" onclick="cmd({cmd:'led',acceso:true})">Accendi</button><button onclick="cmd({cmd:'led',acceso:false})">Spegni</button></div>
+<div class="row"><span class="lbl">Durata</span><select id="dur"><option>5</option><option selected>10</option><option>30</option><option>60</option><option>300</option></select> s</div>
+<div id="pins"></div>
+<div class="row"><button onclick="cmd({cmd:'tutto_spento'})">Spegni tutto</button><button onclick="stato()">Aggiorna</button></div>
+<pre id="out">...</pre>
+<script>
+const PINS=[3,4,5,6,7,10];
+document.getElementById('pins').innerHTML=PINS.map(p=>`<div class="row"><span class="lbl">GPIO ${p}</span><button id="p${p}" onclick="pin(${p})">Accendi</button><button onclick="cmd({cmd:'pin_scrivi',pin:${p},valore:0})">Spegni</button></div>`).join('');
+function pin(p){const d=+document.getElementById('dur').value;if(confirm(`Accendere GPIO ${p} per ${d} s?`))cmd({cmd:'pin_scrivi',pin:p,valore:1,durata_s:d});}
+async function cmd(c){c.id='web';try{const r=await fetch('/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)});show(await r.json());}catch(e){show({ok:false,errore:e.message});}setTimeout(stato,300);}
+async function stato(){try{const s=await(await fetch('/stato')).json();show(s);document.getElementById('ledOn').classList.toggle('on',s.led);
+PINS.forEach(p=>document.getElementById('p'+p).classList.toggle('on',(s.uscite_accese||[]).some(u=>u.pin==p)));}catch(e){}}
+function show(o){document.getElementById('out').textContent=JSON.stringify(o,null,1);}
+stato();setInterval(stato,3000);
+</script></body></html>)HTML";
+
+void handleRoot() { server.send_P(200, "text/html", PAGINA); }
+
 void handleStato() {
   JsonDocument r; aggiungiStato(r);
   String out; serializeJson(r, out);
@@ -288,6 +366,11 @@ void setup() {
   mqtt.setCallback(suMessaggioMqtt);
 
   if (!MQTT_ATTIVO) Serial.println("MQTT: disattivato (host segnaposto in secrets.h)");
+#ifdef PONTE_URL
+  tlsPonte.setCACert(PONTE_CA);
+  Serial.println("Ponte Cloudflare: attivo (" PONTE_URL ")");
+#endif
+  server.on("/", handleRoot);
   server.on("/stato", handleStato);
   server.on("/cmd", handleCmd);
   server.begin();
@@ -320,5 +403,6 @@ void loop() {
   }
 
   gestisciRete();
+  gestisciPonte();
   server.handleClient();
 }

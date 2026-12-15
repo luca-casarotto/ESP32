@@ -1,0 +1,11 @@
+# Ponte Claude ↔ ESP32 su Cloudflare Workers (piano gratuito)
+name = "esp32-ponte"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "esp32-ponte"
+database_id = "SOSTITUISCI_CON_ID_DATABASE"   # lo stampa: npx wrangler d1 create esp32-ponte
+
+# Segreti (NON qui): npx wrangler secret put MCP_TOKEN   e   npx wrangler secret put DEVICE_TOKEN

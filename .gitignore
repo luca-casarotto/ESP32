@@ -5,3 +5,7 @@ secrets.h
 # macOS / build
 .DS_Store
 build/
+.dev.vars
+.wrangler/
+node_modules/
+.segreti*
