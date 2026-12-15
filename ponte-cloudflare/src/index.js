@@ -38,8 +38,21 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {}, additionalProperties: false } },
 ];
 
-const json = (obj, status = 200) =>
-  new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
+// La pagina https://luca-casarotto.github.io/ESP32/ può chiamare /mcp dal browser
+const ORIGINI_CONSENTITE = ["https://luca-casarotto.github.io"];
+function corsPer(request) {
+  const o = request.headers.get("Origin");
+  return ORIGINI_CONSENTITE.includes(o) ? {
+    "Access-Control-Allow-Origin": o,
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin",
+  } : {};
+}
+
+const json = (obj, status = 200, extra = {}) =>
+  new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...extra } });
 
 // Confronto a tempo costante per i token
 function tokenOk(dato, atteso) {
@@ -137,21 +150,23 @@ async function gestisciRpc(env, msg) {
 }
 
 async function gestisciMcp(request, env) {
+  const h = corsPer(request);
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: h });
   const auth = request.headers.get("Authorization") || "";
   if (!tokenOk(auth.replace(/^Bearer\s+/i, ""), env.MCP_TOKEN))
-    return json({ error: "non autorizzato" }, 401);
-  if (request.method === "GET") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+    return json({ error: "non autorizzato" }, 401, h);
+  if (request.method === "GET") return new Response(null, { status: 405, headers: { Allow: "POST", ...h } });
   if (request.method === "DELETE") return new Response(null, { status: 204 });
   if (request.method !== "POST") return new Response(null, { status: 405 });
 
   let body;
-  try { body = await request.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON non valido" } }, 400); }
+  try { body = await request.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON non valido" } }, 400, h); }
   if (Array.isArray(body)) {
     const out = (await Promise.all(body.map((m) => gestisciRpc(env, m)))).filter(Boolean);
-    return out.length ? json(out) : new Response(null, { status: 202 });
+    return out.length ? json(out, 200, h) : new Response(null, { status: 202, headers: h });
   }
   const out = await gestisciRpc(env, body);
-  return out ? json(out) : new Response(null, { status: 202 });
+  return out ? json(out, 200, h) : new Response(null, { status: 202, headers: h });
 }
 
 // ---------- Endpoint per la scheda ----------

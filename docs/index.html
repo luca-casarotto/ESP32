@@ -50,15 +50,34 @@
   <h1>MEC ESP32 · Claude</h1>
   <div class="bar">
     <span id="pBle" class="pill">Bluetooth: no</span>
+    <span id="pPonte" class="pill">Ponte: no</span>
     <span id="pMqtt" class="pill">Wi-Fi/MQTT: no</span>
     <button id="btnBle" type="button">Collega Bluetooth</button>
     <button id="btnNew" type="button">Nuova chat</button>
   </div>
   <p id="bleNote" class="note" hidden>Questo browser non supporta il Bluetooth web (Safari non lo supporta). Apri la pagina nell'app gratuita <b>Bluefy</b> per usare il Bluetooth, oppure usa il canale Wi-Fi.</p>
+  <div class="bar" id="quick" style="margin-top:8px">
+    <button type="button" data-q="ledOn">LED acceso</button>
+    <button type="button" data-q="ledOff">LED spento</button>
+    <button type="button" data-q="stato">Stato</button>
+    <button type="button" data-q="off">Spegni tutto</button>
+  </div>
+  <div class="bar" style="margin-top:6px">
+    <select id="qPin" style="width:auto"><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>10</option></select>
+    <select id="qDur" style="width:auto"><option value="5">5 s</option><option value="10" selected>10 s</option><option value="30">30 s</option><option value="60">60 s</option><option value="300">300 s</option></select>
+    <button type="button" data-q="pinOn">Accendi GPIO</button>
+  </div>
   <details id="cfg">
     <summary>Impostazioni (restano solo su questo telefono)</summary>
     <div class="grid">
-      <label>Chiave API di Claude
+      <label>Indirizzo del ponte Cloudflare
+        <input id="kPonte" autocomplete="off" autocapitalize="off" placeholder="https://esp32-ponte.esp32-ponte.workers.dev">
+      </label>
+      <label>Codice del ponte (MCP_TOKEN, dal file .segreti sul Mac)
+        <input id="kPonteTok" type="password" autocomplete="off">
+      </label>
+      <p class="note">Con il ponte i pulsanti funzionano da ovunque e senza costi. La chiave API qui sotto serve solo per la chat con Claude (a pagamento); per parlare con Claude gratis usa l'app Claude con il connettore ESP32.</p>
+      <label>Chiave API di Claude (facoltativa)
         <input id="kApi" type="password" autocomplete="off" placeholder="sk-ant-...">
       </label>
       <label>Modello
@@ -105,9 +124,12 @@ const NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"; // scriviamo qui
 const NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"; // notifiche dalla scheda
 
 // ---------- Impostazioni ----------
-const K = { api:"mec_api", model:"mec_model", host:"mec_host", user:"mec_user",
+const PONTE_DEFAULT = "https://esp32-ponte.esp32-ponte.workers.dev";
+const K = { ponte:"mec_ponte", ponteTok:"mec_ponte_tok", api:"mec_api", model:"mec_model", host:"mec_host", user:"mec_user",
             pass:"mec_pass", topic:"mec_topic", confirm:"mec_confirm" };
 function loadCfg() {
+  $("kPonte").value = localStorage.getItem(K.ponte) || PONTE_DEFAULT;
+  $("kPonteTok").value = localStorage.getItem(K.ponteTok) || "";
   $("kApi").value = localStorage.getItem(K.api) || "";
   $("kModel").value = localStorage.getItem(K.model) || "claude-opus-5-5";
   $("kHost").value = localStorage.getItem(K.host) || "";
@@ -115,9 +137,11 @@ function loadCfg() {
   $("kPass").value = localStorage.getItem(K.pass) || "";
   $("kTopic").value = localStorage.getItem(K.topic) || "mec_esp32";
   $("kConfirm").checked = localStorage.getItem(K.confirm) !== "0";
-  if (!$("kApi").value) $("cfg").open = true;
+  if (!$("kPonteTok").value && !$("kApi").value) $("cfg").open = true;
 }
 function saveCfg() {
+  localStorage.setItem(K.ponte, ($("kPonte").value.trim() || PONTE_DEFAULT).replace(/\/+$/, ""));
+  localStorage.setItem(K.ponteTok, $("kPonteTok").value.trim());
   localStorage.setItem(K.api, $("kApi").value.trim());
   localStorage.setItem(K.model, $("kModel").value);
   localStorage.setItem(K.host, $("kHost").value.trim());
@@ -189,7 +213,29 @@ function connectMqtt() {
   mq.on("message", (_t, payload) => onLine(new TextDecoder().decode(payload)));
 }
 
+// Ponte Cloudflare: stessi strumenti del connettore di Claude, chiamati dalla pagina
+const TOOL_DI = { stato:"esp32_stato", led:"esp32_led", pin_scrivi:"esp32_pin_scrivi",
+                  pin_leggi:"esp32_pin_leggi", tutto_spento:"esp32_tutto_spento" };
+let ponteOk = false;
+const ponteConfigurato = () => !!localStorage.getItem(K.ponteTok);
+async function ponteSend(cmd, args) {
+  const url = (localStorage.getItem(K.ponte) || PONTE_DEFAULT) + "/mcp";
+  try {
+    const r = await fetch(url, { method:"POST",
+      headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + localStorage.getItem(K.ponteTok) },
+      body: JSON.stringify({ jsonrpc:"2.0", id:Date.now(), method:"tools/call", params:{ name:TOOL_DI[cmd], arguments:args } }) });
+    if (r.status === 401) { ponteOk = false; status(); return { ok:false, errore:"codice del ponte errato" }; }
+    const j = await r.json();
+    if (j.error) return { ok:false, errore:j.error.message };
+    const out = JSON.parse(j.result.content[0].text);
+    ponteOk = true; status();
+    return out;
+  } catch (e) { ponteOk = false; status(); return { ok:false, errore:"ponte non raggiungibile: " + e.message }; }
+}
+
 function status() {
+  $("pPonte").textContent = "Ponte: " + (ponteOk ? "sì" : (ponteConfigurato() ? "?" : "no"));
+  $("pPonte").classList.toggle("on", ponteOk);
   const ble = !!bleRx, wifi = !!(mq && mq.connected);
   $("pBle").textContent = "Bluetooth: " + (ble ? "sì" : "no");
   $("pBle").classList.toggle("on", ble);
@@ -199,6 +245,7 @@ function status() {
 
 // Manda un comando JSON alla scheda: Bluetooth se collegato, altrimenti MQTT
 async function board(cmd, args = {}) {
+  if (!bleRx && ponteConfigurato()) return ponteSend(cmd, args);
   const id = "c" + (++seq) + Date.now().toString(36);
   const line = JSON.stringify({ id, cmd, ...args });
   const reply = new Promise((resolve) => {
@@ -208,7 +255,7 @@ async function board(cmd, args = {}) {
   if (bleRx) await bleSend(line);
   else if (mq && mq.connected) mq.publish((localStorage.getItem(K.topic) || "mec_esp32") + "/cmd", line);
   else { const p = pending.get(id); clearTimeout(p.timer); pending.delete(id);
-         return { ok:false, errore:"scheda non collegata: usa Collega Bluetooth o configura MQTT" }; }
+         return { ok:false, errore:"scheda non collegata: inserisci il codice del ponte nelle impostazioni o usa Collega Bluetooth" }; }
   return reply;
 }
 
@@ -262,7 +309,7 @@ Rispondi sempre in italiano, in modo breve e chiaro: la chat si legge su iPhone.
 let history = [];
 async function ask(text) {
   const apiKey = localStorage.getItem(K.api);
-  if (!apiKey) { $("cfg").open = true; show("Inserisci la chiave API nelle impostazioni.", "err"); return; }
+  if (!apiKey) { show("La chat con Claude qui richiede una chiave API (a pagamento). Usa i pulsanti qui sopra, oppure l'app Claude con il connettore ESP32, che è gratis.", "err"); return; }
   const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
   history.push({ role:"user", content:text });
   show(text, "user");
@@ -308,8 +355,20 @@ async function ask(text) {
 // ---------- Avvio ----------
 loadCfg();
 if (!navigator.bluetooth) { $("btnBle").disabled = true; $("bleNote").hidden = false; }
+async function quick(q) {
+  const azioni = {
+    ledOn: ["led", { acceso:true }], ledOff: ["led", { acceso:false }],
+    stato: ["stato", {}], off: ["tutto_spento", {}],
+    pinOn: ["pin_scrivi", { pin:+$("qPin").value, valore:1, durata_s:+$("qDur").value }],
+  };
+  const [cmd, args] = azioni[q];
+  if (q === "pinOn" && !confirm(`Accendere GPIO ${args.pin} per ${args.durata_s} s?`)) return;
+  const out = await board(cmd, args);
+  show(`${cmd} ${JSON.stringify(args)} → ${JSON.stringify(out)}`, out.ok === false ? "err" : "tool");
+}
+document.querySelectorAll("[data-q]").forEach(b => b.onclick = () => quick(b.dataset.q));
 $("btnBle").onclick = connectBle;
-$("btnSave").onclick = () => { saveCfg(); $("cfg").open = false; connectMqtt(); show("Impostazioni salvate.", "tool"); };
+$("btnSave").onclick = () => { saveCfg(); $("cfg").open = false; connectMqtt(); show("Impostazioni salvate.", "tool"); if (ponteConfigurato()) quick("stato"); };
 $("btnForget").onclick = () => { Object.values(K).forEach(k => localStorage.removeItem(k)); loadCfg(); connectMqtt(); };
 $("btnNew").onclick = () => { history = []; $("chat").innerHTML = ""; };
 $("form").onsubmit = async (e) => {
@@ -321,7 +380,8 @@ $("form").onsubmit = async (e) => {
 };
 connectMqtt();
 status();
-show("Ciao! Collega la scheda (Bluetooth o Wi-Fi) e chiedimi, per esempio: \"com'è la scheda?\" o \"accendi il LED\".", "bot");
+if (ponteConfigurato()) board("stato").then(() => status());
+show("Ciao! Usa i pulsanti qui sopra (funzionano tramite il ponte, gratis). Per la chat con Claude: collega la scheda (Bluetooth o Wi-Fi) e chiedimi, per esempio: \"com'è la scheda?\" o \"accendi il LED\".", "bot");
 </script>
 </body>
 </html>
