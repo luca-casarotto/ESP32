@@ -56,6 +56,9 @@ WebServer server(80);
 String topicCmd = String(MQTT_TOPIC) + "/cmd";
 String topicRes = String(MQTT_TOPIC) + "/res";
 unsigned long ultimoTentativoWifi = 0, ultimoTentativoMqtt = 0;
+// MQTT si attiva solo quando in secrets.h c'è un host vero (non il segnaposto):
+// così i tentativi a vuoto non rallentano Bluetooth e HTTP.
+const bool MQTT_ATTIVO = strstr(MQTT_HOST, "IL_TUO_CLUSTER") == nullptr && strlen(MQTT_HOST) > 0;
 
 // ---------- Bluetooth LE (Nordic UART Service) ----------
 #define NUS_SERVICE "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -215,6 +218,7 @@ void gestisciRete() {
     }
     return;
   }
+  if (!MQTT_ATTIVO) return;
   if (!mqtt.connected() && ora - ultimoTentativoMqtt > 10000) {
     ultimoTentativoMqtt = ora;
     String id = String(NOME_SCHEDA) + "-" + String((uint32_t)ESP.getEfuseMac(), HEX);
@@ -283,6 +287,7 @@ void setup() {
   mqtt.setKeepAlive(30);
   mqtt.setCallback(suMessaggioMqtt);
 
+  if (!MQTT_ATTIVO) Serial.println("MQTT: disattivato (host segnaposto in secrets.h)");
   server.on("/stato", handleStato);
   server.on("/cmd", handleCmd);
   server.begin();
