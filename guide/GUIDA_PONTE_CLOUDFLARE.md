@@ -54,3 +54,25 @@ Il connettore vale anche nell'app Claude su iPhone. In una chat attivalo e chied
 | Seriale: `Ponte: risposta 401` | `DEVICE_TOKEN` diverso da quello del ponte | rigeneralo e rifai `secret put` + firmware |
 | Seriale: `Ponte: risposta -1` | TLS/certificato o Wi-Fi | verifica il Wi-Fi; aggiorna `ponte_ca.h` |
 | Claude dice che il connettore non risponde | URL senza `/mcp` o token errato | ricontrolla il connettore |
+
+## 7. Scheda lontana da casa: hotspot del telefono
+La scheda può stare su un caricatore USB qualsiasi (5 V, anche 1 A basta) e usare la rete dati del telefono. Claude, sullo stesso telefono, la comanda come sempre attraverso il connettore: il ponte è su internet, quindi non importa dove sia la scheda.
+
+```
+iPhone (hotspot + app Claude) ──dati mobili──► ponte Cloudflare ◄──hotspot── ESP32-C3 sul caricatore
+```
+
+1. **iPhone**: Impostazioni → Hotspot personale → attiva **Consenti ad altri di accedere** e **Massimizza compatibilità** (la scheda vede solo i 2,4 GHz). Il nome della rete è il nome dell'iPhone (Impostazioni → Generali → Info → Nome).
+2. **secrets.h**: aggiungi la seconda rete (la prima resta quella di casa):
+   ```
+   #define WIFI2_SSID     "iPhone di ..."
+   #define WIFI2_PASSWORD "<password dell'hotspot>"
+   ```
+3. Ricarica il firmware dal Mac (una volta sola). Da quel momento la scheda prova la rete di casa e, se non la trova, l'hotspot; alterna ogni 15 s finché una delle due risponde.
+4. **Test**: stacca la scheda dal Mac, mettila sul caricatore, attiva l'hotspot. Entro ~30 s l'iPhone mostra "1 connessione"; chiedi a Claude "com'è la scheda?" → `rete` = nome dell'hotspot.
+
+Limiti:
+- **Dati mobili**: sull'hotspot la scheda interroga il ponte ogni 5 s invece di 2 (cambia con `#define PONTE_POLL_HOTSPOT_MS` in `secrets.h`). Ordine di grandezza: 10-20 MB al giorno [da verificare in Impostazioni → Cellulare → Hotspot personale]. Spegni l'hotspot quando non serve.
+- **Ritardo**: fino a ~5 s per comando sull'hotspot.
+- **Distanza**: la scheda deve restare entro qualche metro dal telefono (antenna piccola, potenza ridotta).
+- **Hotspot che si spegne**: se l'iPhone resta senza dispositivi collegati per un po' l'hotspot si spegne; quando lo riaccendi la scheda si ricollega da sola entro ~30 s.

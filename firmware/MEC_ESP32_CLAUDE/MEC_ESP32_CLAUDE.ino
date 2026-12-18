@@ -62,6 +62,17 @@ WebServer server(80);
 String topicCmd = String(MQTT_TOPIC) + "/cmd";
 String topicRes = String(MQTT_TOPIC) + "/res";
 unsigned long ultimoTentativoWifi = 0, ultimoTentativoMqtt = 0;
+// Reti Wi-Fi conosciute: la scheda prova la prima e, se non c'è, la seconda
+// (per esempio l'hotspot dell'iPhone, WIFI2_* in secrets.h), alternandole ogni 15 s.
+#ifdef WIFI2_SSID
+const char *RETI_SSID[] = {WIFI_SSID, WIFI2_SSID};
+const char *RETI_PASS[] = {WIFI_PASSWORD, WIFI2_PASSWORD};
+#else
+const char *RETI_SSID[] = {WIFI_SSID};
+const char *RETI_PASS[] = {WIFI_PASSWORD};
+#endif
+const int N_RETI = sizeof(RETI_SSID) / sizeof(RETI_SSID[0]);
+int reteCorrente = -1;                   // -1 = nessun tentativo ancora
 // MQTT si attiva solo quando in secrets.h c'è un host vero (non il segnaposto):
 // così i tentativi a vuoto non rallentano Bluetooth e HTTP.
 const bool MQTT_ATTIVO = strstr(MQTT_HOST, "IL_TUO_CLUSTER") == nullptr && strlen(MQTT_HOST) > 0;
@@ -136,6 +147,7 @@ void aggiungiStato(JsonDocument &r) {
   r["heap_libero"] = ESP.getFreeHeap();
   r["wifi"]       = WiFi.status() == WL_CONNECTED;
   if (WiFi.status() == WL_CONNECTED) {
+    r["rete"] = WiFi.SSID();
     r["ip"]   = WiFi.localIP().toString();
     r["rssi"] = WiFi.RSSI();
   }
@@ -218,9 +230,10 @@ void gestisciRete() {
   if (WiFi.status() != WL_CONNECTED) {
     if (ora - ultimoTentativoWifi > 15000) {     // riprova ogni 15 s, senza bloccare
       ultimoTentativoWifi = ora;
+      reteCorrente = (reteCorrente + 1) % N_RETI;  // il tentativo prima è fallito: passa alla rete successiva
       WiFi.disconnect();
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-      Serial.println("Wi-Fi: connessione in corso...");
+      WiFi.begin(RETI_SSID[reteCorrente], RETI_PASS[reteCorrente]);
+      Serial.printf("Wi-Fi: connessione a \"%s\"...\n", RETI_SSID[reteCorrente]);
     }
     return;
   }
@@ -245,9 +258,22 @@ void gestisciRete() {
 WiFiClientSecure tlsPonte;
 HTTPClient httpPonte;
 unsigned long ultimoPoll = 0;
+// Ogni quanto la scheda chiede i comandi al ponte. Sull'hotspot del telefono
+// si interroga più di rado per consumare meno dati mobili (vedi guida).
+#ifndef PONTE_POLL_MS
+#define PONTE_POLL_MS 2000
+#endif
+#ifndef PONTE_POLL_HOTSPOT_MS
+#define PONTE_POLL_HOTSPOT_MS 5000
+#endif
 
 void gestisciPonte() {
-  if (WiFi.status() != WL_CONNECTED || millis() - ultimoPoll < 2000) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  unsigned long intervallo = PONTE_POLL_MS;
+#ifdef WIFI2_SSID
+  if (reteCorrente == 1) intervallo = PONTE_POLL_HOTSPOT_MS;   // collegata all'hotspot
+#endif
+  if (millis() - ultimoPoll < intervallo) return;
   ultimoPoll = millis();
   httpPonte.setReuse(true);                      // tiene aperta la connessione TLS
   httpPonte.setTimeout(5000);
@@ -397,7 +423,8 @@ void loop() {
   static bool ipStampato = false;
   if (WiFi.status() == WL_CONNECTED && !ipStampato) {
     ipStampato = true;
-    Serial.print("Wi-Fi collegato, IP: "); Serial.println(WiFi.localIP());
+    Serial.print("Wi-Fi collegato a \""); Serial.print(WiFi.SSID());
+    Serial.print("\", IP: "); Serial.println(WiFi.localIP());
   } else if (WiFi.status() != WL_CONNECTED) {
     ipStampato = false;
   }
