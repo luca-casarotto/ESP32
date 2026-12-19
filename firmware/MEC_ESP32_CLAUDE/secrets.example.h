@@ -9,6 +9,12 @@
 #define WIFI_SSID     "NOME_RETE"
 #define WIFI_PASSWORD "PASSWORD_RETE"
 
+// Seconda rete (facoltativa): l'hotspot del telefono. Togli i // per attivarla.
+// SSID = nome dell'hotspot, uguale a Impostazioni > Generali > Info > Nome dell'iPhone.
+// Sull'iPhone attiva "Massimizza compatibilità" (la scheda vede solo i 2,4 GHz).
+// #define WIFI2_SSID     "iPhone di NOME"
+// #define WIFI2_PASSWORD "PASSWORD_HOTSPOT"
+
 // Broker MQTT con TLS (es. HiveMQ Cloud, piano gratuito).
 // L'host è quello del cluster, es. "xxxxxxxx.s1.eu.hivemq.cloud"
 #define MQTT_HOST     "IL_TUO_CLUSTER.s1.eu.hivemq.cloud"

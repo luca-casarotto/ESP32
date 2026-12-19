@@ -53,8 +53,8 @@ def esp32_led(acceso: bool) -> dict:
 
 
 @server.tool(annotations=ToolAnnotations(destructiveHint=True))
-def esp32_pin_scrivi(pin: Literal[3, 4, 5, 6, 7, 10], valore: Literal[0, 1], durata_s: int = 10) -> dict:
-    """Porta un'uscita digitale (GPIO 3, 4, 5, 6, 7 o 10, logica 3,3 V) a 1 o a 0.
+def esp32_pin_scrivi(pin: Literal[3, 5, 6, 7, 10], valore: Literal[0, 1], durata_s: int = 10) -> dict:
+    """Porta un'uscita digitale (GPIO 3, 5, 6, 7 o 10, logica 3,3 V) a 1 o a 0.
     Un'uscita a 1 torna a 0 da sola dopo durata_s secondi (1-300, default 10).
     Usala solo per ciò che l'utente ha chiesto esplicitamente."""
     durata_s = max(1, min(300, int(durata_s)))
@@ -62,7 +62,7 @@ def esp32_pin_scrivi(pin: Literal[3, 4, 5, 6, 7, 10], valore: Literal[0, 1], dur
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def esp32_pin_leggi(pin: Literal[0, 1, 3, 4, 5, 6, 7, 10]) -> dict:
+def esp32_pin_leggi(pin: Literal[0, 1, 3, 5, 6, 7, 10]) -> dict:
     """Legge il livello di un pin. Gli ingressi liberi hanno il pull-up:
     1 = aperto, 0 = collegato a GND."""
     return _comando("pin_leggi", pin=pin)
@@ -72,6 +72,33 @@ def esp32_pin_leggi(pin: Literal[0, 1, 3, 4, 5, 6, 7, 10]) -> dict:
 def esp32_tutto_spento() -> dict:
     """Spegne subito il LED e tutte le uscite della scheda."""
     return _comando("tutto_spento")
+
+
+# ---------- TV Samsung via HDMI-CEC (la scheda è collegata a un ingresso HDMI della TV) ----------
+
+@server.tool()
+def tv_accendi() -> dict:
+    """Accende la TV Samsung del soggiorno di Luca (UE40D5000) via HDMI-CEC."""
+    return _comando("tv", azione="accendi")
+
+
+@server.tool()
+def tv_standby() -> dict:
+    """Mette in standby la TV Samsung di Luca via HDMI-CEC."""
+    return _comando("tv", azione="standby")
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def tv_stato() -> dict:
+    """Chiede alla TV Samsung, via HDMI-CEC, se è accesa o in standby."""
+    return _comando("tv", azione="stato")
+
+
+@server.tool()
+def tv_ingresso(hdmi: Literal[1, 2, 3, 4]) -> dict:
+    """Chiede alla TV Samsung di passare all'ingresso HDMI indicato (1-4).
+    Su questo modello potrebbe non funzionare: in quel caso la TV ignora il comando."""
+    return _comando("tv", azione="ingresso", hdmi=hdmi)
 
 
 if __name__ == "__main__":

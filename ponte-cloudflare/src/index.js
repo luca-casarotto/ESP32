@@ -21,21 +21,35 @@ const TOOLS = [
     description: "Accende (acceso=true) o spegne (acceso=false) il LED di bordo della scheda.",
     inputSchema: { type: "object", properties: { acceso: { type: "boolean" } }, required: ["acceso"], additionalProperties: false } },
   { name: "esp32_pin_scrivi",
-    description: "Porta un'uscita digitale (GPIO 3, 4, 5, 6, 7 o 10, logica 3,3 V) a 1 o a 0. Un'uscita a 1 torna a 0 da sola dopo durata_s secondi (1-300, default 10). Usala solo per ciò che l'utente ha chiesto esplicitamente.",
+    description: "Porta un'uscita digitale (GPIO 3, 5, 6, 7 o 10, logica 3,3 V) a 1 o a 0. Un'uscita a 1 torna a 0 da sola dopo durata_s secondi (1-300, default 10). Usala solo per ciò che l'utente ha chiesto esplicitamente.",
     inputSchema: { type: "object", properties: {
-      pin: { type: "integer", enum: [3, 4, 5, 6, 7, 10] },
+      pin: { type: "integer", enum: [3, 5, 6, 7, 10] },
       valore: { type: "integer", enum: [0, 1] },
       durata_s: { type: "integer", minimum: 1, maximum: 300 } },
       required: ["pin", "valore"], additionalProperties: false },
     annotations: { destructiveHint: true } },
   { name: "esp32_pin_leggi",
-    description: "Legge il livello di un pin (GPIO 0, 1, 3, 4, 5, 6, 7 o 10). Ingressi con pull-up: 1 = aperto, 0 = collegato a GND.",
-    inputSchema: { type: "object", properties: { pin: { type: "integer", enum: [0, 1, 3, 4, 5, 6, 7, 10] } },
+    description: "Legge il livello di un pin (GPIO 0, 1, 3, 5, 6, 7 o 10). Ingressi con pull-up: 1 = aperto, 0 = collegato a GND.",
+    inputSchema: { type: "object", properties: { pin: { type: "integer", enum: [0, 1, 3, 5, 6, 7, 10] } },
       required: ["pin"], additionalProperties: false },
     annotations: { readOnlyHint: true } },
   { name: "esp32_tutto_spento",
     description: "Spegne subito il LED e tutte le uscite della scheda.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "tv_accendi",
+    description: "Accende la TV Samsung di Luca (UE40D5000) via HDMI-CEC.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "tv_standby",
+    description: "Mette in standby la TV Samsung di Luca via HDMI-CEC.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "tv_stato",
+    description: "Chiede alla TV Samsung, via HDMI-CEC, se è accesa o in standby.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true } },
+  { name: "tv_ingresso",
+    description: "Chiede alla TV Samsung di passare all'ingresso HDMI indicato (1-4). Su questo modello potrebbe non funzionare.",
+    inputSchema: { type: "object", properties: { hdmi: { type: "integer", enum: [1, 2, 3, 4] } },
+      required: ["hdmi"], additionalProperties: false } },
 ];
 
 // La pagina https://luca-casarotto.github.io/ESP32/ può chiamare /mcp dal browser
@@ -105,17 +119,28 @@ async function eseguiTool(env, name, args = {}) {
     case "esp32_pin_scrivi": {
       const pin = Number(args.pin), valore = Number(args.valore);
       const durata_s = Math.max(1, Math.min(300, Number(args.durata_s ?? 10)));
-      if (![3, 4, 5, 6, 7, 10].includes(pin) || ![0, 1].includes(valore))
+      if (![3, 5, 6, 7, 10].includes(pin) || ![0, 1].includes(valore))
         return { ok: false, errore: "pin o valore non consentiti" };
       return inviaAllaScheda(env, { id: "cl", cmd: "pin_scrivi", pin, valore, durata_s });
     }
     case "esp32_pin_leggi": {
       const pin = Number(args.pin);
-      if (![0, 1, 3, 4, 5, 6, 7, 10].includes(pin)) return { ok: false, errore: "pin non consentito" };
+      if (![0, 1, 3, 5, 6, 7, 10].includes(pin)) return { ok: false, errore: "pin non consentito" };
       return inviaAllaScheda(env, { id: "cl", cmd: "pin_leggi", pin });
     }
     case "esp32_tutto_spento":
       return inviaAllaScheda(env, { id: "cl", cmd: "tutto_spento" });
+    case "tv_accendi":
+      return inviaAllaScheda(env, { id: "cl", cmd: "tv", azione: "accendi" });
+    case "tv_standby":
+      return inviaAllaScheda(env, { id: "cl", cmd: "tv", azione: "standby" });
+    case "tv_stato":
+      return inviaAllaScheda(env, { id: "cl", cmd: "tv", azione: "stato" });
+    case "tv_ingresso": {
+      const hdmi = Number(args.hdmi);
+      if (![1, 2, 3, 4].includes(hdmi)) return { ok: false, errore: "hdmi deve essere 1, 2, 3 o 4" };
+      return inviaAllaScheda(env, { id: "cl", cmd: "tv", azione: "ingresso", hdmi });
+    }
     default:
       return null;
   }
