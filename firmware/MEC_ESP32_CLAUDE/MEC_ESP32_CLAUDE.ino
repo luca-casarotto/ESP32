@@ -12,9 +12,11 @@
   Protocollo: una riga JSON per comando, terminata da '\n'.
     {"id":"a1","cmd":"stato"}
     {"id":"a2","cmd":"led","acceso":true}
-    {"id":"a3","cmd":"pin_scrivi","pin":4,"valore":1,"durata_s":10}
+    {"id":"a3","cmd":"pin_scrivi","pin":5,"valore":1,"durata_s":10}
     {"id":"a4","cmd":"pin_leggi","pin":3}
     {"id":"a5","cmd":"tutto_spento"}
+    {"id":"a6","cmd":"tv","azione":"accendi"}      // anche "standby", "stato",
+    {"id":"a7","cmd":"tv","azione":"ingresso","hdmi":2}   // HDMI-CEC, vedi cec_tv.h
   Risposta: {"id":"a1","ok":true,...} oppure {"id":"a1","ok":false,"errore":"..."}
 
   Sicurezza: ogni uscita accesa con pin_scrivi torna a 0 da sola dopo durata_s
@@ -33,6 +35,11 @@
 #include <BLEServer.h>
 #include <BLE2902.h>
 #include "secrets.h"
+// HDMI-CEC verso la TV: GPIO della linea CEC e ingresso HDMI della TV
+// in cui è infilato l'adattatore (guida: guide/TV_SAMSUNG_CEC.md)
+#define CEC_PIN 4
+#define CEC_INGRESSO_HDMI 1
+#include "cec_tv.h"
 #ifdef PONTE_URL
 #include <HTTPClient.h>
 #include "ponte_ca.h"
@@ -44,10 +51,11 @@
 const int  LED_PIN = 8;
 const bool LED_ATTIVO_BASSO = true;      // SuperMini: il LED si accende con LOW
 
-// Uscite consentite a Claude (niente pin di strapping 2/8/9, niente USB 18/19)
-const int PIN_USCITE[]  = {3, 4, 5, 6, 7, 10};
+// Uscite consentite a Claude (niente pin di strapping 2/8/9, niente USB 18/19,
+// niente GPIO4 che è la linea HDMI-CEC verso la TV)
+const int PIN_USCITE[]  = {3, 5, 6, 7, 10};
 // Ingressi leggibili
-const int PIN_INGRESSI[] = {0, 1, 3, 4, 5, 6, 7, 10};
+const int PIN_INGRESSI[] = {0, 1, 3, 5, 6, 7, 10};
 const unsigned long DURATA_DEFAULT_S = 10;
 const unsigned long DURATA_MAX_S     = 300;
 
@@ -154,6 +162,10 @@ void aggiungiStato(JsonDocument &r) {
   r["mqtt"]      = mqtt.connected();
   r["bluetooth"] = (bool)bleCollegato;
   r["led"]       = ledAcceso;
+  JsonObject c = r["cec"].to<JsonObject>();
+  c["pin"] = CEC_PIN;
+  c["indirizzo_logico"] = cec::indirizzoLogico();
+  c["ingresso_hdmi"] = CEC_INGRESSO_HDMI;
   JsonArray accese = r["uscite_accese"].to<JsonArray>();
   for (int p : PIN_USCITE) {
     if (scadenzaPin[p]) {
@@ -162,6 +174,33 @@ void aggiungiStato(JsonDocument &r) {
       o["spegne_tra_s"] = (scadenzaPin[p] - millis()) / 1000;
     }
   }
+}
+
+// Comandi HDMI-CEC per la TV: accendi, standby, stato, ingresso (hdmi 1-4)
+void comandoTV(JsonDocument &req, JsonDocument &res) {
+  String azione = req["azione"] | "";
+  res["azione"] = azione;
+  cec::Esito e = cec::OK;
+  if (azione == "accendi") {
+    e = cec::accendiTV();
+  } else if (azione == "standby") {
+    e = cec::standbyTV();
+  } else if (azione == "stato") {
+    int s = cec::statoTV(e);
+    if (e == cec::OK) {
+      const char *nomi[] = {"accesa", "standby", "in accensione", "in spegnimento"};
+      if (s >= 0 && s <= 3) res["tv"] = nomi[s];
+      else res["tv"] = "nessuna risposta (la TV ha ricevuto la domanda ma non ha risposto)";
+    }
+  } else if (azione == "ingresso") {
+    int hdmi = req["hdmi"] | 0;
+    if (hdmi < 1 || hdmi > 4) { res["ok"] = false; res["errore"] = "hdmi deve essere 1, 2, 3 o 4"; return; }
+    e = cec::ingressoTV(hdmi);
+    res["hdmi"] = hdmi;
+  } else {
+    res["ok"] = false; res["errore"] = "azione tv sconosciuta: " + azione; return;
+  }
+  if (e != cec::OK) { res["ok"] = false; res["errore"] = cec::testoEsito(e); }
 }
 
 String esegui(const String &riga) {
@@ -206,6 +245,8 @@ String esegui(const String &riga) {
       }
     } else if (cmd == "tutto_spento") {
       tuttoSpento();
+    } else if (cmd == "tv") {
+      comandoTV(req, res);
     } else {
       res["ok"] = false; res["errore"] = "comando sconosciuto: " + cmd;
     }
@@ -321,16 +362,18 @@ button.on{background:#2f7d4f;color:#fff;border-color:#2f7d4f}.row{display:flex;f
 select{font:inherit;padding:8px;border-radius:8px}</style></head><body>
 <h1>MEC_ESP32</h1>
 <div class="row"><span class="lbl">LED</span><button id="ledOn" onclick="cmd({cmd:'led',acceso:true})">Accendi</button><button onclick="cmd({cmd:'led',acceso:false})">Spegni</button></div>
+<div class="row"><span class="lbl">TV</span><button onclick="cmd({cmd:'tv',azione:'accendi'})">Accendi</button><button onclick="cmd({cmd:'tv',azione:'standby'})">Standby</button><button onclick="cmd({cmd:'tv',azione:'stato'})">Stato</button></div>
 <div class="row"><span class="lbl">Durata</span><select id="dur"><option>5</option><option selected>10</option><option>30</option><option>60</option><option>300</option></select> s</div>
 <div id="pins"></div>
 <div class="row"><button onclick="cmd({cmd:'tutto_spento'})">Spegni tutto</button><button onclick="stato()">Aggiorna</button></div>
 <pre id="out">...</pre>
 <script>
-const PINS=[3,4,5,6,7,10];
+const PINS=[3,5,6,7,10];
 document.getElementById('pins').innerHTML=PINS.map(p=>`<div class="row"><span class="lbl">GPIO ${p}</span><button id="p${p}" onclick="pin(${p})">Accendi</button><button onclick="cmd({cmd:'pin_scrivi',pin:${p},valore:0})">Spegni</button></div>`).join('');
 function pin(p){const d=+document.getElementById('dur').value;if(confirm(`Accendere GPIO ${p} per ${d} s?`))cmd({cmd:'pin_scrivi',pin:p,valore:1,durata_s:d});}
-async function cmd(c){c.id='web';try{const r=await fetch('/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)});show(await r.json());}catch(e){show({ok:false,errore:e.message});}setTimeout(stato,300);}
-async function stato(){try{const s=await(await fetch('/stato')).json();show(s);document.getElementById('ledOn').classList.toggle('on',s.led);
+let ultimoCmd=0;
+async function cmd(c){c.id='web';ultimoCmd=Date.now();try{const r=await fetch('/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)});show(await r.json());}catch(e){show({ok:false,errore:e.message});}setTimeout(stato,300);}
+async function stato(){try{const s=await(await fetch('/stato')).json();if(Date.now()-ultimoCmd>5000)show(s);document.getElementById('ledOn').classList.toggle('on',s.led);
 PINS.forEach(p=>document.getElementById('p'+p).classList.toggle('on',(s.uscite_accese||[]).some(u=>u.pin==p)));}catch(e){}}
 function show(o){document.getElementById('out').textContent=JSON.stringify(o,null,1);}
 stato();setInterval(stato,3000);
@@ -363,6 +406,7 @@ void setup() {
 
   pinMode(LED_PIN, OUTPUT); scriviLed(false);
   for (int p : PIN_USCITE) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  cec::avvia();   // linea HDMI-CEC verso la TV
 
   // Bluetooth LE
   BLEDevice::init(NOME_SCHEDA);

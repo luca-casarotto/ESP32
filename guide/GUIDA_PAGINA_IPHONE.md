@@ -27,8 +27,8 @@ Per collegare un dispositivo usa solo queste uscite, a 3,3 V e pochi mA:
 
 | GPIO ESP32-C3 | Uso | Note |
 |---|---|---|
-| 3, 4, 5, 6, 7, 10 | uscite che Claude può accendere | si spengono da sole dopo `durata_s` (max 300 s) |
-| 0, 1, 3, 4, 5, 6, 7, 10 | ingressi leggibili | pull-up interno: 1 = aperto, 0 = a GND |
+| 3, 5, 6, 7, 10 | uscite che Claude può accendere | si spengono da sole dopo `durata_s` (max 300 s) |
+| 0, 1, 3, 5, 6, 7, 10 | ingressi leggibili | pull-up interno: 1 = aperto, 0 = a GND |
 | 8 | LED di bordo | pin di strapping: usato solo come uscita dopo l'avvio |
 | 2, 9, 18, 19 | non usati | strapping (2, 9) e USB (18, 19) |
 
@@ -78,7 +78,7 @@ Modello predefinito: Claude Opus 5.5; puoi scegliere Sonnet 5.5 o Haiku 5.5, pi�
 4. Scrivi "com'è la scheda?" → compare la riga grigia `esp32_stato … → {"ok":true,…}` e Claude risponde con temperatura e stato.
 5. Scrivi "accendi il LED" → il LED si accende; "spegni tutto" → si spegne.
 6. Spegni il Bluetooth dell'iPhone e riprova il punto 4: ora la pillola "Wi-Fi/MQTT: sì" è verde e il comando passa da internet.
-7. "Accendi GPIO 4 per 5 secondi" → la pagina chiede conferma; dopo 5 s il seriale scrive `Uscita 4 spenta (timeout)`.
+7. "Accendi GPIO 5 per 5 secondi" → la pagina chiede conferma; dopo 5 s il seriale scrive `Uscita 5 spenta (timeout)`.
 
 ## 7. Problemi frequenti
 | Sintomo | Causa probabile | Rimedio |
