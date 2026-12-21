@@ -9,6 +9,12 @@
 #define WIFI_SSID     "NOME_RETE"
 #define WIFI_PASSWORD "PASSWORD_RETE"
 
+// Seconda rete (facoltativa): l'hotspot del telefono. Togli i // per attivarla.
+// SSID = nome dell'hotspot, uguale a Impostazioni > Generali > Info > Nome dell'iPhone.
+// Sull'iPhone attiva "Massimizza compatibilità" (la scheda vede solo i 2,4 GHz).
+// #define WIFI2_SSID     "iPhone di NOME"
+// #define WIFI2_PASSWORD "PASSWORD_HOTSPOT"
+
 // Broker MQTT con TLS (es. HiveMQ Cloud, piano gratuito).
 // L'host è quello del cluster, es. "xxxxxxxx.s1.eu.hivemq.cloud"
 #define MQTT_HOST     "IL_TUO_CLUSTER.s1.eu.hivemq.cloud"
@@ -60,3 +66,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 // da Claude anche a Mac spento. Vedi guide/GUIDA_PONTE_CLOUDFLARE.md
 // #define PONTE_URL    "https://esp32-ponte.TUO-SOTTODOMINIO.workers.dev"
 // #define DEVICE_TOKEN "CODICE_SEGRETO_SCHEDA"
+
+// eduroam (facoltativo, WPA2-Enterprise PEAP)
+// #define EDUROAM_USER     "nome@ateneo.it"
+// #define EDUROAM_PASSWORD "PASSWORD_ATENEO"

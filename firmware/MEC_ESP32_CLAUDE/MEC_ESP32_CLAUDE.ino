@@ -12,9 +12,11 @@
   Protocollo: una riga JSON per comando, terminata da '\n'.
     {"id":"a1","cmd":"stato"}
     {"id":"a2","cmd":"led","acceso":true}
-    {"id":"a3","cmd":"pin_scrivi","pin":4,"valore":1,"durata_s":10}
+    {"id":"a3","cmd":"pin_scrivi","pin":5,"valore":1,"durata_s":10}
     {"id":"a4","cmd":"pin_leggi","pin":3}
     {"id":"a5","cmd":"tutto_spento"}
+    {"id":"a6","cmd":"tv","azione":"accendi"}      // anche "standby", "stato",
+    {"id":"a7","cmd":"tv","azione":"ingresso","hdmi":2}   // HDMI-CEC, vedi cec_tv.h
   Risposta: {"id":"a1","ok":true,...} oppure {"id":"a1","ok":false,"errore":"..."}
 
   Sicurezza: ogni uscita accesa con pin_scrivi torna a 0 da sola dopo durata_s
@@ -32,10 +34,19 @@
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLE2902.h>
+#include "esp_wpa2.h"   // per spegnere la modalità WPA2-Enterprise prima delle reti con password
 #include "secrets.h"
+// HDMI-CEC verso la TV: GPIO della linea CEC e ingresso HDMI della TV
+// in cui è infilato l'adattatore (guida: guide/TV_SAMSUNG_CEC.md)
+#define CEC_PIN 4
+#define CEC_INGRESSO_HDMI 1
+#include "cec_tv.h"
 #ifdef PONTE_URL
 #include <HTTPClient.h>
 #include "ponte_ca.h"
+#endif
+#ifdef EDUROAM_USER
+#include "eduroam_ca.h"
 #endif
 
 // ---------- Pin ----------
@@ -44,10 +55,11 @@
 const int  LED_PIN = 8;
 const bool LED_ATTIVO_BASSO = true;      // SuperMini: il LED si accende con LOW
 
-// Uscite consentite a Claude (niente pin di strapping 2/8/9, niente USB 18/19)
-const int PIN_USCITE[]  = {3, 4, 5, 6, 7, 10};
+// Uscite consentite a Claude (niente pin di strapping 2/8/9, niente USB 18/19,
+// niente GPIO4 che è la linea HDMI-CEC verso la TV)
+const int PIN_USCITE[]  = {3, 5, 6, 7, 10};
 // Ingressi leggibili
-const int PIN_INGRESSI[] = {0, 1, 3, 4, 5, 6, 7, 10};
+const int PIN_INGRESSI[] = {0, 1, 3, 5, 6, 7, 10};
 const unsigned long DURATA_DEFAULT_S = 10;
 const unsigned long DURATA_MAX_S     = 300;
 
@@ -61,7 +73,22 @@ PubSubClient mqtt(tls);
 WebServer server(80);
 String topicCmd = String(MQTT_TOPIC) + "/cmd";
 String topicRes = String(MQTT_TOPIC) + "/res";
-unsigned long ultimoTentativoWifi = 0, ultimoTentativoMqtt = 0;
+unsigned long ultimoTentativoMqtt = 0;
+// Reti Wi-Fi conosciute, in ordine di preferenza. Finché non è collegata la scheda
+// ripete all'infinito: scansione -> prova le reti note visibili -> nuova scansione.
+// 0 = casa (WIFI_*), 1 = hotspot iPhone (WIFI2_*), poi eduroam (EDUROAM_*, WPA2-Enterprise PEAP).
+struct Rete { const char *ssid; const char *pass; bool enterprise; };
+const Rete RETI[] = {
+  {WIFI_SSID, WIFI_PASSWORD, false},
+#ifdef WIFI2_SSID
+  {WIFI2_SSID, WIFI2_PASSWORD, false},
+#endif
+#ifdef EDUROAM_USER
+  {"eduroam", EDUROAM_PASSWORD, true},
+#endif
+};
+const int N_RETI = sizeof(RETI) / sizeof(RETI[0]);
+int reteCorrente = -1;                   // -1 = nessun tentativo ancora
 // MQTT si attiva solo quando in secrets.h c'è un host vero (non il segnaposto):
 // così i tentativi a vuoto non rallentano Bluetooth e HTTP.
 const bool MQTT_ATTIVO = strstr(MQTT_HOST, "IL_TUO_CLUSTER") == nullptr && strlen(MQTT_HOST) > 0;
@@ -136,12 +163,17 @@ void aggiungiStato(JsonDocument &r) {
   r["heap_libero"] = ESP.getFreeHeap();
   r["wifi"]       = WiFi.status() == WL_CONNECTED;
   if (WiFi.status() == WL_CONNECTED) {
+    r["rete"] = WiFi.SSID();
     r["ip"]   = WiFi.localIP().toString();
     r["rssi"] = WiFi.RSSI();
   }
   r["mqtt"]      = mqtt.connected();
   r["bluetooth"] = (bool)bleCollegato;
   r["led"]       = ledAcceso;
+  JsonObject c = r["cec"].to<JsonObject>();
+  c["pin"] = CEC_PIN;
+  c["indirizzo_logico"] = cec::indirizzoLogico();
+  c["ingresso_hdmi"] = CEC_INGRESSO_HDMI;
   JsonArray accese = r["uscite_accese"].to<JsonArray>();
   for (int p : PIN_USCITE) {
     if (scadenzaPin[p]) {
@@ -150,6 +182,33 @@ void aggiungiStato(JsonDocument &r) {
       o["spegne_tra_s"] = (scadenzaPin[p] - millis()) / 1000;
     }
   }
+}
+
+// Comandi HDMI-CEC per la TV: accendi, standby, stato, ingresso (hdmi 1-4)
+void comandoTV(JsonDocument &req, JsonDocument &res) {
+  String azione = req["azione"] | "";
+  res["azione"] = azione;
+  cec::Esito e = cec::OK;
+  if (azione == "accendi") {
+    e = cec::accendiTV();
+  } else if (azione == "standby") {
+    e = cec::standbyTV();
+  } else if (azione == "stato") {
+    int s = cec::statoTV(e);
+    if (e == cec::OK) {
+      const char *nomi[] = {"accesa", "standby", "in accensione", "in spegnimento"};
+      if (s >= 0 && s <= 3) res["tv"] = nomi[s];
+      else res["tv"] = "nessuna risposta (la TV ha ricevuto la domanda ma non ha risposto)";
+    }
+  } else if (azione == "ingresso") {
+    int hdmi = req["hdmi"] | 0;
+    if (hdmi < 1 || hdmi > 4) { res["ok"] = false; res["errore"] = "hdmi deve essere 1, 2, 3 o 4"; return; }
+    e = cec::ingressoTV(hdmi);
+    res["hdmi"] = hdmi;
+  } else {
+    res["ok"] = false; res["errore"] = "azione tv sconosciuta: " + azione; return;
+  }
+  if (e != cec::OK) { res["ok"] = false; res["errore"] = cec::testoEsito(e); }
 }
 
 String esegui(const String &riga) {
@@ -194,6 +253,8 @@ String esegui(const String &riga) {
       }
     } else if (cmd == "tutto_spento") {
       tuttoSpento();
+    } else if (cmd == "tv") {
+      comandoTV(req, res);
     } else {
       res["ok"] = false; res["errore"] = "comando sconosciuto: " + cmd;
     }
@@ -213,17 +274,152 @@ void suMessaggioMqtt(char *topic, byte *payload, unsigned int len) {
   mqtt.publish(topicRes.c_str(), out.c_str());
 }
 
+// ---------- Wi-Fi: ricerca senza fine, mai bloccante ----------
+// Macchina a stati chiamata a ogni giro di loop(): ogni passo dura pochi microsecondi,
+// quindi Bluetooth, HTTP e timeout delle uscite continuano a funzionare durante la ricerca.
+enum FaseWifi { W_SCAN_AVVIA, W_SCAN_ATTESA, W_ATTESA_CONNESSIONE, W_COLLEGATO };
+FaseWifi faseWifi = W_SCAN_AVVIA;
+unsigned long tFaseWifi = 0;           // millis() di inizio della fase
+unsigned long pausaScanMs = 0;         // attesa prima della prossima scansione
+int candidati[8]; int nCandidati = 0, idxCandidato = 0;
+int scanFalliti = 0;
+uint32_t giroRicerca = 0;
+volatile uint8_t ultimoMotivoDisconnessione = 0;
+
+const unsigned long TIMEOUT_CONN_MS       = 15000;  // rete con password
+const unsigned long TIMEOUT_CONN_EAP_MS   = 25000;  // eduroam: PEAP richiede più scambi
+const unsigned long TIMEOUT_SCAN_MS       = 12000;
+const unsigned long PAUSA_TRA_GIRI_MS     = 3000;   // dopo aver provato tutte le reti
+const unsigned long PAUSA_NESSUNA_RETE_MS = 5000;   // nessuna rete nota in vista
+
+void suEventoWifi(WiFiEvent_t ev, WiFiEventInfo_t info) {
+  if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+    ultimoMotivoDisconnessione = info.wifi_sta_disconnected.reason;
+}
+
+void provaRete(int i) {
+  reteCorrente = i;
+  const Rete &r = RETI[i];
+  WiFi.disconnect();
+#ifdef EDUROAM_USER
+  if (r.enterprise) {
+    // PEAP/MSCHAPv2 come da guida Iuav; il certificato del server viene verificato con la CA USERTrust.
+    WiFi.begin(r.ssid, WPA2_AUTH_PEAP, EDUROAM_USER, EDUROAM_USER, r.pass, EDUROAM_CA);
+  } else
+#endif
+  {
+    // Il core 2.0.x lascia attiva la modalità Enterprise dopo un tentativo su eduroam:
+    // senza questa riga le reti di casa e hotspot fallirebbero per sempre.
+    esp_wifi_sta_wpa2_ent_disable();
+    WiFi.begin(r.ssid, r.pass);
+  }
+  tFaseWifi = millis();
+  faseWifi = W_ATTESA_CONNESSIONE;
+  Serial.printf("Wi-Fi: provo \"%s\" (%d/%d)...\n", r.ssid, idxCandidato + 1, nCandidati);
+}
+
+void nuovaScansioneTra(unsigned long ms) {
+  pausaScanMs = ms;
+  tFaseWifi = millis();
+  faseWifi = W_SCAN_AVVIA;
+}
+
+void gestisciWifi() {
+  unsigned long ora = millis();
+  bool collegato = WiFi.status() == WL_CONNECTED;
+
+  switch (faseWifi) {
+    case W_COLLEGATO:
+      if (!collegato) {
+        uint8_t m = ultimoMotivoDisconnessione;
+        Serial.printf("Wi-Fi: perso il collegamento a \"%s\" (motivo %u %s): riprendo la ricerca\n",
+                      RETI[reteCorrente].ssid, m, WiFi.disconnectReasonName((wifi_err_reason_t)m));
+        giroRicerca = 0;
+        nuovaScansioneTra(500);
+      }
+      return;
+
+    case W_SCAN_AVVIA: {
+      if (ora - tFaseWifi < pausaScanMs) return;
+      WiFi.disconnect();            // ferma un eventuale tentativo in corso, altrimenti la scansione fallisce
+      WiFi.scanDelete();
+      int16_t r = WiFi.scanNetworks(true);   // asincrona: il risultato arriva in W_SCAN_ATTESA
+      if (r == WIFI_SCAN_FAILED) {
+        if (++scanFalliti < 3) { nuovaScansioneTra(1000); return; }
+        // La scansione non parte: prova comunque tutte le reti alla cieca
+        Serial.println("Wi-Fi: scansione non disponibile, provo tutte le reti note");
+        scanFalliti = 0;
+        nCandidati = 0;
+        for (int i = 0; i < N_RETI && nCandidati < 8; i++) candidati[nCandidati++] = i;
+        idxCandidato = 0;
+        provaRete(candidati[0]);
+        return;
+      }
+      scanFalliti = 0;
+      giroRicerca++;
+      Serial.printf("Wi-Fi: ricerca reti (giro %lu)...\n", (unsigned long)giroRicerca);
+      tFaseWifi = ora;
+      faseWifi = W_SCAN_ATTESA;
+      return;
+    }
+
+    case W_SCAN_ATTESA: {
+      int16_t n = WiFi.scanComplete();
+      if (n == WIFI_SCAN_RUNNING && ora - tFaseWifi < TIMEOUT_SCAN_MS) return;
+      nCandidati = 0;
+      if (n >= 0) {
+        Serial.printf("Wi-Fi: %d reti viste\n", n);
+        for (int k = 0; k < n && k < 20; k++)
+          Serial.printf("   %4d dBm  can %2d  %s\n", WiFi.RSSI(k), WiFi.channel(k), WiFi.SSID(k).c_str());
+        // Reti note visibili, nell'ordine di preferenza di RETI[]
+        for (int i = 0; i < N_RETI && nCandidati < 8; i++)
+          for (int k = 0; k < n; k++)
+            if (WiFi.SSID(k) == RETI[i].ssid) { candidati[nCandidati++] = i; break; }
+      } else {
+        Serial.println("Wi-Fi: scansione fallita o scaduta");
+      }
+      WiFi.scanDelete();
+      if (nCandidati == 0) {
+        // Ogni 5 giri senza reti note in vista prova comunque tutte le reti alla cieca
+        // (es. hotspot appena acceso, non ancora comparso nella scansione)
+        if (giroRicerca % 5 == 0) {
+          Serial.println("Wi-Fi: nessuna rete nota in vista, provo comunque tutte");
+          for (int i = 0; i < N_RETI && nCandidati < 8; i++) candidati[nCandidati++] = i;
+        } else {
+          Serial.println("Wi-Fi: nessuna rete nota in vista, nuova ricerca tra 5 s");
+          nuovaScansioneTra(PAUSA_NESSUNA_RETE_MS);
+          return;
+        }
+      }
+      idxCandidato = 0;
+      provaRete(candidati[0]);
+      return;
+    }
+
+    case W_ATTESA_CONNESSIONE: {
+      if (collegato) {
+        faseWifi = W_COLLEGATO;
+        Serial.printf("Wi-Fi collegato a \"%s\", IP: %s, RSSI %d dBm\n",
+                      WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+        return;
+      }
+      unsigned long timeout = RETI[reteCorrente].enterprise ? TIMEOUT_CONN_EAP_MS : TIMEOUT_CONN_MS;
+      if (ora - tFaseWifi < timeout) return;
+      uint8_t m = ultimoMotivoDisconnessione;
+      Serial.printf("Wi-Fi: \"%s\" non risponde (motivo %u %s)\n", RETI[reteCorrente].ssid,
+                    m, m ? WiFi.disconnectReasonName((wifi_err_reason_t)m) : "-");
+      ultimoMotivoDisconnessione = 0;
+      if (++idxCandidato < nCandidati) provaRete(candidati[idxCandidato]);
+      else nuovaScansioneTra(PAUSA_TRA_GIRI_MS);      // ricomincia da capo, all'infinito
+      return;
+    }
+  }
+}
+
 void gestisciRete() {
   unsigned long ora = millis();
-  if (WiFi.status() != WL_CONNECTED) {
-    if (ora - ultimoTentativoWifi > 15000) {     // riprova ogni 15 s, senza bloccare
-      ultimoTentativoWifi = ora;
-      WiFi.disconnect();
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-      Serial.println("Wi-Fi: connessione in corso...");
-    }
-    return;
-  }
+  gestisciWifi();
+  if (faseWifi != W_COLLEGATO || WiFi.status() != WL_CONNECTED) return;
   if (!MQTT_ATTIVO) return;
   if (!mqtt.connected() && ora - ultimoTentativoMqtt > 10000) {
     ultimoTentativoMqtt = ora;
@@ -245,9 +441,22 @@ void gestisciRete() {
 WiFiClientSecure tlsPonte;
 HTTPClient httpPonte;
 unsigned long ultimoPoll = 0;
+// Ogni quanto la scheda chiede i comandi al ponte. Sull'hotspot del telefono
+// si interroga più di rado per consumare meno dati mobili (vedi guida).
+#ifndef PONTE_POLL_MS
+#define PONTE_POLL_MS 2000
+#endif
+#ifndef PONTE_POLL_HOTSPOT_MS
+#define PONTE_POLL_HOTSPOT_MS 5000
+#endif
 
 void gestisciPonte() {
-  if (WiFi.status() != WL_CONNECTED || millis() - ultimoPoll < 2000) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  unsigned long intervallo = PONTE_POLL_MS;
+#ifdef WIFI2_SSID
+  if (reteCorrente == 1) intervallo = PONTE_POLL_HOTSPOT_MS;   // collegata all'hotspot
+#endif
+  if (millis() - ultimoPoll < intervallo) return;
   ultimoPoll = millis();
   httpPonte.setReuse(true);                      // tiene aperta la connessione TLS
   httpPonte.setTimeout(5000);
@@ -295,16 +504,18 @@ button.on{background:#2f7d4f;color:#fff;border-color:#2f7d4f}.row{display:flex;f
 select{font:inherit;padding:8px;border-radius:8px}</style></head><body>
 <h1>MEC_ESP32</h1>
 <div class="row"><span class="lbl">LED</span><button id="ledOn" onclick="cmd({cmd:'led',acceso:true})">Accendi</button><button onclick="cmd({cmd:'led',acceso:false})">Spegni</button></div>
+<div class="row"><span class="lbl">TV</span><button onclick="cmd({cmd:'tv',azione:'accendi'})">Accendi</button><button onclick="cmd({cmd:'tv',azione:'standby'})">Standby</button><button onclick="cmd({cmd:'tv',azione:'stato'})">Stato</button></div>
 <div class="row"><span class="lbl">Durata</span><select id="dur"><option>5</option><option selected>10</option><option>30</option><option>60</option><option>300</option></select> s</div>
 <div id="pins"></div>
 <div class="row"><button onclick="cmd({cmd:'tutto_spento'})">Spegni tutto</button><button onclick="stato()">Aggiorna</button></div>
 <pre id="out">...</pre>
 <script>
-const PINS=[3,4,5,6,7,10];
+const PINS=[3,5,6,7,10];
 document.getElementById('pins').innerHTML=PINS.map(p=>`<div class="row"><span class="lbl">GPIO ${p}</span><button id="p${p}" onclick="pin(${p})">Accendi</button><button onclick="cmd({cmd:'pin_scrivi',pin:${p},valore:0})">Spegni</button></div>`).join('');
 function pin(p){const d=+document.getElementById('dur').value;if(confirm(`Accendere GPIO ${p} per ${d} s?`))cmd({cmd:'pin_scrivi',pin:p,valore:1,durata_s:d});}
-async function cmd(c){c.id='web';try{const r=await fetch('/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)});show(await r.json());}catch(e){show({ok:false,errore:e.message});}setTimeout(stato,300);}
-async function stato(){try{const s=await(await fetch('/stato')).json();show(s);document.getElementById('ledOn').classList.toggle('on',s.led);
+let ultimoCmd=0;
+async function cmd(c){c.id='web';ultimoCmd=Date.now();try{const r=await fetch('/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)});show(await r.json());}catch(e){show({ok:false,errore:e.message});}setTimeout(stato,300);}
+async function stato(){try{const s=await(await fetch('/stato')).json();if(Date.now()-ultimoCmd>5000)show(s);document.getElementById('ledOn').classList.toggle('on',s.led);
 PINS.forEach(p=>document.getElementById('p'+p).classList.toggle('on',(s.uscite_accese||[]).some(u=>u.pin==p)));}catch(e){}}
 function show(o){document.getElementById('out').textContent=JSON.stringify(o,null,1);}
 stato();setInterval(stato,3000);
@@ -337,6 +548,7 @@ void setup() {
 
   pinMode(LED_PIN, OUTPUT); scriviLed(false);
   for (int p : PIN_USCITE) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  cec::avvia();   // linea HDMI-CEC verso la TV
 
   // Bluetooth LE
   BLEDevice::init(NOME_SCHEDA);
@@ -357,8 +569,11 @@ void setup() {
   Serial.println("Bluetooth LE attivo: " NOME_SCHEDA);
 
   // Wi-Fi + MQTT con TLS
+  WiFi.persistent(false);        // non riscrivere la flash a ogni tentativo
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(NOME_SCHEDA);
+  WiFi.setAutoReconnect(false);  // la riconnessione la gestisce gestisciWifi(), che ruota tra le reti
+  WiFi.onEvent(suEventoWifi);
   tls.setCACert(ROOT_CA);
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setBufferSize(1024);
@@ -392,14 +607,6 @@ void loop() {
       digitalWrite(p, LOW); scadenzaPin[p] = 0;
       Serial.printf("Uscita %d spenta (timeout)\n", p);
     }
-  }
-
-  static bool ipStampato = false;
-  if (WiFi.status() == WL_CONNECTED && !ipStampato) {
-    ipStampato = true;
-    Serial.print("Wi-Fi collegato, IP: "); Serial.println(WiFi.localIP());
-  } else if (WiFi.status() != WL_CONNECTED) {
-    ipStampato = false;
   }
 
   gestisciRete();
