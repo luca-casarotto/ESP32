@@ -304,7 +304,14 @@ void provaRete(int i) {
 #ifdef EDUROAM_USER
   if (r.enterprise) {
     // PEAP/MSCHAPv2 come da guida Iuav; il certificato del server viene verificato con la CA USERTrust.
-    WiFi.begin(r.ssid, WPA2_AUTH_PEAP, EDUROAM_USER, EDUROAM_USER, r.pass, EDUROAM_CA);
+    // Senza Wi-Fi l'orologio della scheda è fermo al 1970: si salta il controllo delle date
+    // del certificato (la firma della CA resta verificata).
+    esp_wifi_sta_wpa2_ent_set_disable_time_check(true);
+    // La CA si passa qui, con la lunghezza che include il '\0' finale: mbedTLS riconosce
+    // un PEM solo così. WiFi.begin() del core 2.0.x usa strlen() senza +1, il certificato
+    // non viene letto e il server RADIUS viene sempre rifiutato (motivo 1 dopo ~4 s).
+    esp_wifi_sta_wpa2_ent_set_ca_cert((const unsigned char *)EDUROAM_CA, strlen(EDUROAM_CA) + 1);
+    WiFi.begin(r.ssid, WPA2_AUTH_PEAP, EDUROAM_USER, EDUROAM_USER, r.pass, NULL);
   } else
 #endif
   {
